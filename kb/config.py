@@ -48,6 +48,24 @@ EMBED_MODEL = os.getenv("EMBED_MODEL", "")
 # Parallel LLM calls during indexing and benchmarking (lower it if you hit rate limits).
 WORKERS = int(os.getenv("WORKERS", "4"))
 
+# Bound each network phase so one stalled provider request cannot block an indexing run forever.
+# LLM_TIMEOUT_SECONDS remains the general timeout for providers that expose only one timeout knob.
+# OpenAI uses the more precise phase settings below; HTTPX has no independent overall deadline.
+# Retries are opt-in: provider SDK retries are disabled in kb.llm to avoid nested retries.
+LLM_TIMEOUT_SECONDS = max(1.0, float(os.getenv("LLM_TIMEOUT_SECONDS", "60")))
+LLM_CONNECT_TIMEOUT_SECONDS = max(1.0, float(os.getenv("LLM_CONNECT_TIMEOUT_SECONDS", "15")))
+LLM_READ_TIMEOUT_SECONDS = max(1.0, float(os.getenv("LLM_READ_TIMEOUT_SECONDS", "180")))
+LLM_WRITE_TIMEOUT_SECONDS = max(1.0, float(os.getenv("LLM_WRITE_TIMEOUT_SECONDS", "60")))
+LLM_POOL_TIMEOUT_SECONDS = max(1.0, float(os.getenv("LLM_POOL_TIMEOUT_SECONDS", "15")))
+LLM_RETRIES = max(0, int(os.getenv("LLM_RETRIES", "0")))
+
+# Extraction is a small, structured task. Keep its budget independent from answer
+# generation so a reasoning model cannot spend an unbounded completion on one page.
+GRAPH_EXTRACT_MAX_TOKENS = max(256, int(os.getenv("GRAPH_EXTRACT_MAX_TOKENS", "2048")))
+GRAPH_EXTRACT_MAX_TRIPLES = max(1, int(os.getenv("GRAPH_EXTRACT_MAX_TRIPLES", "6")))
+WIKI_NOTES_MAX_TOKENS = max(256, int(os.getenv("WIKI_NOTES_MAX_TOKENS", "800")))
+WIKI_NOTES_MAX_FACTS = max(1, int(os.getenv("WIKI_NOTES_MAX_FACTS", "10")))
+
 # USD per 1M tokens (input, output) used only for the cost estimate in the report.
 # Defaults are placeholders: set the real prices of your provider in .env.
 PRICE = {

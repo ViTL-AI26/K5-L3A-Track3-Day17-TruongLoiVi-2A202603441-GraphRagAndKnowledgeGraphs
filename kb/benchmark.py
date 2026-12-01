@@ -17,6 +17,7 @@ import time
 from collections import defaultdict
 
 from . import config, llm
+from .crawl import load_pages
 
 RESULTS = config.OUT / "bench_results.jsonl"
 REPORT = config.OUT / "benchmark.md"
@@ -35,6 +36,50 @@ def _systems() -> dict:
     }
 
 
+def _require_index_artifacts(systems: list[str]) -> None:
+    """Fail before any paid benchmark call when a requested index is incomplete.
+
+    A `--limit` smoke build deliberately writes normal-looking output paths. Counting
+    source pages and validated checkpoints prevents it from being benchmarked as the
+    full 110-page index.
+    """
+    from . import compile_wiki
+
+    expected_pages = len(load_pages())
+    if "wiki" in systems:
+        notes_path = config.OUT / "page_notes.json"
+        status_path = config.OUT / "page_notes_status.json"
+        articles = [p for p in config.WIKI_DIR.glob("*.md") if p.name not in {"index.md", "_lint.md"}]
+        try:
+            notes = json.loads(notes_path.read_text())
+            status = json.loads(status_path.read_text())
+        except (OSError, json.JSONDecodeError):
+            notes, status = {}, {}
+        complete = (isinstance(notes, dict) and isinstance(status, dict) and len(notes) == expected_pages
+                    and len(articles) == len(compile_wiki.TOPICS)
+                    and all(status.get(slug, {}).get("status") == "success" for slug in notes))
+        if not complete:
+            raise SystemExit("wiki index is incomplete (need full page notes, statuses, and all topic articles); "
+                             "run `python -m kb.compile_wiki` without --limit first")
+    if {"graph", "hybrid"} & set(systems):
+        from . import graph_build
+        try:
+            graph = graph_build.load()
+            done = json.loads(graph_build.DONE_FILE.read_text())
+            status = json.loads(graph_build.STATUS_FILE.read_text())
+            triples_nonempty = graph_build.TRIPLE_FILE.exists() and graph_build.TRIPLE_FILE.stat().st_size > 0
+        except (OSError, ValueError, json.JSONDecodeError, SystemExit):
+            graph, done, status, triples_nonempty = None, [], {}, False
+        complete = (graph is not None
+                    and sum(data.get("type") == "Page" for _, data in graph.nodes(data=True)) == expected_pages
+                    and len(set(done)) == expected_pages and triples_nonempty
+                    and all(status.get(slug, {}).get("status") in {"success", "empty"} for slug in done)
+                    and any(data.get("layer") == "llm" for *_, data in graph.edges(data=True)))
+        if not complete:
+            raise SystemExit("graph index is incomplete (need a full 110-page graph with validated LLM triples); "
+                             "run `python -m kb.graph_build` without --limit first")
+
+
 def load_questions() -> list[dict]:
     return json.loads((config.DATA / "questions.json").read_text())
 
@@ -43,8 +88,10 @@ def load_questions() -> list[dict]:
 def page_recall(pages: list[str], gold: list[str]) -> float | None:
     """Fraction of gold pages that appear in `pages`. None when there are no gold pages
     (unanswerable questions), so they do not distort the average."""
-    # Part 7 — TODO: recall over gold pages, None for empty gold
-    raise NotImplementedError("TODO(Part 7): recall over gold pages, None for empty gold")
+    if not gold:
+        return None
+    retrieved = set(pages)
+    return sum(page in retrieved for page in gold) / len(gold)
 
 
 JUDGE_SYSTEM = """You grade answers about a software SDK against a reference answer.
@@ -64,8 +111,18 @@ def judge(q: dict, answer: str) -> dict:
     """LLM-as-judge on the strong tier. Returns {"score": float in {0, 0.5, 1}, "reason": str}.
     Shortcut without an LLM call: for an unanswerable question, an answer containing ABSTAIN
     scores 1. Clamp anything unexpected to the nearest allowed value."""
-    # Part 7 — TODO: abstention shortcut, prompt, parse, clamp
-    raise NotImplementedError("TODO(Part 7): abstention shortcut, prompt, parse, clamp")
+    if q["type"] == "unanswerable" and ABSTAIN in answer.lower():
+        return {"score": 1.0, "reason": "Correctly abstained for an unanswerable question."}
+    expected = "\n".join(f"- {item}" for item in q.get("expected", []))
+    prompt = f"Question:\n{q['question']}\n\nReference answer:\n{expected}\n\nCandidate answer:\n{answer}"
+    parsed = llm.parse_json(llm.chat(prompt, system=JUDGE_SYSTEM, tier="strong", max_tokens=300), default={})
+    parsed = parsed if isinstance(parsed, dict) else {}
+    try:
+        raw_score = float(parsed.get("score", 0))
+    except (TypeError, ValueError):
+        raw_score = 0.0
+    score = min((0.0, 0.5, 1.0), key=lambda allowed: abs(allowed - raw_score))
+    return {"score": score, "reason": str(parsed.get("reason", ""))}
 
 
 # --------------------------------------------------------------------------- run
@@ -80,7 +137,18 @@ def run_one(system: str, fn, q: dict) -> dict:
         out, error = {"answer": "", "pages": []}, f"{type(e).__name__}: {e}"
     latency = time.perf_counter() - t0
     u = llm.reset_usage()
-    verdict = judge(q, out["answer"]) if not error else {"score": 0.0, "reason": error}
+    if error:
+        verdict = {"score": 0.0, "reason": error}
+    else:
+        try:
+            verdict = judge(q, out["answer"])
+        except Exception as exc:
+            # Keep the generated answer and make a provider-side judge failure
+            # explicit.  ``run`` deliberately does not treat this row as done,
+            # so a later invocation retries the judge (with the generator reply
+            # served from the LLM cache) instead of silently accepting a score.
+            error = f"judge: {llm.error_label(exc)}"
+            verdict = {"score": 0.0, "reason": error}
     llm.reset_usage()
     return {"id": q["id"], "type": q["type"], "system": system, "answer": out["answer"],
             "pages": out.get("pages", []), "recall": page_recall(out.get("pages", []), q["gold_pages"]),
@@ -95,15 +163,20 @@ def run_one(system: str, fn, q: dict) -> dict:
             "context_tokens": out.get("context_tokens")}
 
 
-def run(systems: list[str], ids: list[str] | None = None) -> None:
+def run(systems: list[str], ids: list[str] | None = None, rerun: bool = False) -> None:
     table = _systems()
     unknown = set(systems) - set(table)
     if unknown:
         raise SystemExit(f"unknown systems: {sorted(unknown)}; choose from {sorted(table)}")
+    _require_index_artifacts(systems)
     questions = [q for q in load_questions() if not ids or q["id"] in ids]
     done = set()
-    if RESULTS.exists():
-        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())}
+    if RESULTS.exists() and not rerun:
+        # System failures are durable benchmark outcomes.  Judge transport errors
+        # are not: retry only those pairs on the next run, preserving the cached
+        # generator response and avoiding a full-benchmark restart.
+        done = {(r["system"], r["id"]) for r in map(json.loads, RESULTS.read_text().splitlines())
+                if not str(r.get("error") or "").startswith("judge:")}
     jobs = [(s, q) for s in systems for q in questions if (s, q["id"]) not in done]
     print(f"{len(jobs)} runs to do ({len(done)} already in {RESULTS.name}), {config.WORKERS} workers")
     with RESULTS.open("a") as f:
@@ -197,8 +270,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--systems", default="closed_book,flat,agentic,wiki,graph,hybrid")
     ap.add_argument("--ids", help="comma-separated question ids, e.g. q01,q11")
+    ap.add_argument("--rerun", action="store_true", help="rerun the selected systems/ids; latest rows replace prior rows in the report")
     ap.add_argument("--report", action="store_true", help="only rebuild the report")
     args = ap.parse_args()
     if not args.report:
-        run(args.systems.split(","), args.ids.split(",") if args.ids else None)
+        run(args.systems.split(","), args.ids.split(",") if args.ids else None, args.rerun)
     print(report())

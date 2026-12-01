@@ -31,6 +31,45 @@ _lock = threading.Lock()
 _cache: dict[str, dict] | None = None
 
 
+class LLMTruncatedResponse(RuntimeError):
+    """A provider returned a completion that ended at its output limit."""
+
+    def __init__(self, finish_reason: str | None):
+        self.finish_reason = finish_reason or "length"
+        super().__init__(f"completion ended with {self.finish_reason}")
+
+
+def error_label(exc: Exception) -> str:
+    """Return a safe, content-free failure label, including a timeout phase when exposed."""
+    current = exc
+    for _ in range(4):
+        name = type(current).__name__
+        lower = name.lower()
+        if "connecttimeout" in lower:
+            return f"{type(exc).__name__}:connect_timeout"
+        if "readtimeout" in lower:
+            return f"{type(exc).__name__}:read_timeout"
+        if "writetimeout" in lower:
+            return f"{type(exc).__name__}:write_timeout"
+        if "pooltimeout" in lower:
+            return f"{type(exc).__name__}:pool_timeout"
+        current = current.__cause__ or current.__context__
+        if current is None:
+            break
+    if "timeout" in type(exc).__name__.lower():
+        return f"{type(exc).__name__}:unknown_timeout_phase"
+    return type(exc).__name__
+
+
+def _retryable(exc: Exception) -> bool:
+    """Retry only transient transport/rate-limit/server failures when retries are enabled."""
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int):
+        return status == 429 or status >= 500
+    label = error_label(exc).lower()
+    return any(part in label for part in ("timeout", "connection", "connecterror", "network"))
+
+
 @dataclass
 class Usage:
     """Running token/latency totals. Reset per question by the benchmark.
@@ -126,8 +165,9 @@ def _load_cache() -> dict[str, dict]:
     return _cache
 
 
-def _cache_key(model: str, system: str, prompt: str, max_tokens: int) -> str:
-    raw = json.dumps([model, system, prompt, max_tokens], ensure_ascii=False)
+def _cache_key(model: str, system: str, prompt: str, max_tokens: int,
+               reasoning_effort: str | None, verbosity: str | None) -> str:
+    raw = json.dumps([model, system, prompt, max_tokens, reasoning_effort, verbosity], ensure_ascii=False)
     return hashlib.md5(raw.encode()).hexdigest()
 
 
@@ -135,7 +175,7 @@ def _cache_key(model: str, system: str, prompt: str, max_tokens: int) -> str:
 THINKING_FLOOR = int(os.getenv("LLM_MIN_MAX_TOKENS", "2048"))
 
 
-def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int, dict]:
     base = os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com").rstrip("/")
     # No temperature/top_p: Claude 5.x models reject non-default sampling parameters (HTTP 400),
     # so repeated runs are not guaranteed to be identical. The response cache keeps reruns stable.
@@ -148,39 +188,66 @@ def _anthropic(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
         base + "/v1/messages", data=json.dumps(body).encode(), method="POST",
         headers={"x-api-key": os.environ["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01",
                  "content-type": "application/json"})
-    with urllib.request.urlopen(req, timeout=120) as resp:
+    with urllib.request.urlopen(req, timeout=config.LLM_TIMEOUT_SECONDS) as resp:
         data = json.loads(resp.read())
     text = "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text")
-    return text, data["usage"]["input_tokens"], data["usage"]["output_tokens"]
+    return text, data["usage"]["input_tokens"], data["usage"]["output_tokens"], {
+        "finish_reason": data.get("stop_reason"),
+    }
 
 
-def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+def _bedrock(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int, dict]:
     import boto3  # optional dependency, only needed for this provider
+    from botocore.config import Config
 
     # Claude 5.5 models on Bedrock are served through the Mantle Messages endpoint with "anthropic."
     # model IDs; older models work through Converse as below. No temperature, as in _anthropic.
-    client = boto3.client("bedrock-runtime", region_name=os.getenv("AWS_REGION", "us-east-1"))
+    client = boto3.client(
+        "bedrock-runtime", region_name=os.getenv("AWS_REGION", "us-east-1"),
+        config=Config(connect_timeout=config.LLM_TIMEOUT_SECONDS, read_timeout=config.LLM_TIMEOUT_SECONDS,
+                      retries={"max_attempts": 0}),
+    )
     resp = client.converse(
         modelId=model, system=[{"text": system}],
         messages=[{"role": "user", "content": [{"text": prompt}]}],
         inferenceConfig={"maxTokens": max(max_tokens, THINKING_FLOOR)})
     text = "".join(c.get("text", "") for c in resp["output"]["message"]["content"])
-    return text, resp["usage"]["inputTokens"], resp["usage"]["outputTokens"]
+    return text, resp["usage"]["inputTokens"], resp["usage"]["outputTokens"], {
+        "finish_reason": resp.get("stopReason"),
+    }
 
 
-def _openai(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+def _openai(model: str, system: str, prompt: str, max_tokens: int,
+            reasoning_effort: str | None = None, verbosity: str | None = None) -> tuple[str, int, int, dict]:
+    # This OpenAI package is built on httpx2 (not the separately installed httpx).
+    # Its Timeout object must come from the same transport package to preserve phase values.
+    import httpx2 as httpx
     from openai import OpenAI
 
-    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None)
+    # OpenAI's SDK otherwise has its own long timeout and retries. Keep one bounded
+    # request here; kb.llm.chat owns the optional retry policy for every provider.
+    timeout = httpx.Timeout(connect=config.LLM_CONNECT_TIMEOUT_SECONDS,
+                            read=config.LLM_READ_TIMEOUT_SECONDS,
+                            write=config.LLM_WRITE_TIMEOUT_SECONDS,
+                            pool=config.LLM_POOL_TIMEOUT_SECONDS)
+    client = OpenAI(base_url=os.getenv("OPENAI_BASE_URL") or None, timeout=timeout, max_retries=0)
+    options = {}
+    if reasoning_effort:
+        options["reasoning_effort"] = reasoning_effort
+    if verbosity:
+        options["verbosity"] = verbosity
     resp = client.chat.completions.create(
         # Newer OpenAI models take max_completion_tokens and reject a custom temperature.
         model=model, max_completion_tokens=max_tokens,
-        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}])
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}], **options)
     u = resp.usage
-    return resp.choices[0].message.content or "", u.prompt_tokens, u.completion_tokens
+    choice = resp.choices[0]
+    return choice.message.content or "", u.prompt_tokens, u.completion_tokens, {
+        "finish_reason": choice.finish_reason,
+    }
 
 
-def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int, dict]:
     # The CLI has no temperature/max_tokens flags; token counts are approximated.
     # --system-prompt replaces Claude Code's coding-agent prompt: without it the model, given no
     # context (closed_book), answers with grep tool calls over the lab folder instead of text.
@@ -194,10 +261,10 @@ def _claude_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[
     if out.returncode != 0:
         raise RuntimeError(f"claude -p failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()[-400:]}")
     text = out.stdout.strip()
-    return text, approx_tokens(system + prompt), approx_tokens(text)
+    return text, approx_tokens(system + prompt), approx_tokens(text), {}
 
 
-def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int, dict]:
     import tempfile
 
     full = f"Follow these instructions exactly and do not use any tools.\n<system>\n{system}\n</system>\n\n{prompt}"
@@ -209,16 +276,16 @@ def _codex_cli(model: str, system: str, prompt: str, max_tokens: int) -> tuple[s
         if out.returncode != 0:
             raise RuntimeError(f"codex exec failed (exit {out.returncode}): {(out.stderr or out.stdout).strip()[-400:]}")
         text = open(last.name).read().strip()
-    return text, approx_tokens(full), approx_tokens(text)
+    return text, approx_tokens(full), approx_tokens(text), {}
 
 
 # Tests replace this with a function (system, prompt) -> str.
 STUB: Callable[[str, str], str] = lambda system, prompt: "STUB"
 
 
-def _stub(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int]:
+def _stub(model: str, system: str, prompt: str, max_tokens: int) -> tuple[str, int, int, dict]:
     text = STUB(system, prompt)
-    return text, approx_tokens(system + prompt), approx_tokens(text)
+    return text, approx_tokens(system + prompt), approx_tokens(text), {}
 
 
 _PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "openai": _openai,
@@ -227,11 +294,12 @@ _PROVIDERS = {"anthropic": _anthropic, "bedrock": _bedrock, "openai": _openai,
 
 # ---------------------------------------------------------------------------- API
 def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = "strong",
-         max_tokens: int = 1024, use_cache: bool = True) -> str:
+         max_tokens: int = 1024, use_cache: bool = True, require_complete: bool = False,
+         reasoning_effort: str | None = None, verbosity: str | None = None) -> str:
     """Single-turn completion. `tier` is 'strong' or 'fast' (see .env)."""
     provider = os.getenv("LLM_PROVIDER", config.LLM_PROVIDER).lower()
     model = config.MODEL_STRONG if tier == "strong" else config.MODEL_FAST
-    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens)
+    key = _cache_key(f"{provider}:{model}", system, prompt, max_tokens, reasoning_effort, verbosity)
     cache = _load_cache()
     use_cache = use_cache and os.getenv("LLM_NO_CACHE", "") != "1"
     u = usage()
@@ -244,19 +312,24 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
         u.by_tier[tier][0] += row["in"]
         u.by_tier[tier][1] += row["out"]
         u.seconds += row.get("sec", 0.0)   # replay the original latency so cached runs stay comparable
+        if require_complete and row.get("meta", {}).get("finish_reason") in {"length", "max_tokens"}:
+            raise LLMTruncatedResponse(row["meta"].get("finish_reason"))
         return row["text"]
 
     fn = _PROVIDERS[provider]
     t0 = time.time()
-    for attempt in range(4):
+    for attempt in range(config.LLM_RETRIES + 1):
         try:
-            text, tin, tout = fn(model, system, prompt, max_tokens)
+            if provider == "openai":
+                text, tin, tout, meta = fn(model, system, prompt, max_tokens, reasoning_effort, verbosity)
+            else:
+                text, tin, tout, meta = fn(model, system, prompt, max_tokens)
             break
-        except Exception as exc:  # retry transient errors with backoff
-            if attempt == 3 or provider == "stub":
+        except Exception as exc:
+            if attempt == config.LLM_RETRIES or provider == "stub" or not _retryable(exc):
                 raise
             wait = 2 ** attempt * 3
-            print(f"  [llm] {type(exc).__name__}: {str(exc)[:120]} -> retry in {wait}s")
+            print(f"  [llm] {error_label(exc)} on attempt {attempt + 1} -> retry in {wait}s")
             time.sleep(wait)
     sec = time.time() - t0
     u.seconds += sec
@@ -265,8 +338,12 @@ def chat(prompt: str, system: str = "You are a helpful assistant.", tier: str = 
     u.output_tokens += tout
     u.by_tier[tier][0] += tin
     u.by_tier[tier][1] += tout
-    if provider != "stub":
-        row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2)}
+    if require_complete and meta.get("finish_reason") in {"length", "max_tokens"}:
+        # The provider charged and supplied usage, but a structured extraction must not
+        # accept a response that ended mid-JSON. Do not cache it as a successful answer.
+        raise LLMTruncatedResponse(meta.get("finish_reason"))
+    if provider != "stub" and use_cache:
+        row = {"key": key, "text": text, "in": tin, "out": tout, "sec": round(sec, 2), "meta": meta}
         with _lock:
             cache[key] = row
             with _CACHE_FILE.open("a") as f:

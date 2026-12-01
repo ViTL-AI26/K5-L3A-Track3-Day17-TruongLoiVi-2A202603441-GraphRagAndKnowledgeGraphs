@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from collections import defaultdict
@@ -79,25 +80,102 @@ Structure:
 - <topic ids>"""
 
 NOTES_FILE = config.OUT / "page_notes.json"
+NOTES_STATUS_FILE = config.OUT / "page_notes_status.json"
+NOTES_MAX_TOKENS = config.WIKI_NOTES_MAX_TOKENS
+NOTES_MAX_FACTS = config.WIKI_NOTES_MAX_FACTS
 
 
 # ------------------------------------------------------------------- 1. enrich
+class MalformedNotesResponse(RuntimeError):
+    """The fast model did not return the required notes JSON object."""
+
+
+def _write_json_atomic(path, value) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(value, indent=1, ensure_ascii=False))
+    os.replace(tmp, path)
+
+
+def _write_text_atomic(path, text: str) -> None:
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def page_notes(page: dict) -> dict:
     """Summary, topics (filtered to TOPICS, default ['examples'] for example pages else
     ['getting-started']) and facts (list of str) for one page. Use the fast tier.
     Send the page as 'Title / slug / section / markdown (first ~6000 chars)' plus the topic list."""
-    # Part 4 — TODO: prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics
-    raise NotImplementedError("TODO(Part 4): prompt the fast model with NOTES_SYSTEM, parse JSON, validate topics")
+    topic_lines = "\n".join(f"- {topic_id}: {description}" for topic_id, description in TOPICS.items())
+    prompt = (
+        f"Title: {page['title']}\nSlug: {page['slug']}\nSection: {page.get('section', '')}\n\n"
+        f"Allowed topic ids (choose 1 to 3 ONLY from this list):\n{topic_lines}\n\n"
+        f"Markdown:\n{page['markdown'][:6000]}"
+    )
+    # Preserve durable per-page checkpoints, but follow the reference's tolerant
+    # note normalization: incomplete optional fields mean less evidence, not a
+    # fabricated fact or a failed page. Truncated provider completions still fail.
+    response = llm.chat(prompt, system=NOTES_SYSTEM, tier="fast", max_tokens=NOTES_MAX_TOKENS,
+                        use_cache=False, require_complete=True, reasoning_effort="minimal", verbosity="low")
+    raw = llm.parse_json(response, default={})
+    if not isinstance(raw, dict):
+        raw = {}
+    raw_topics = raw.get("topics") or []
+    if not isinstance(raw_topics, list):
+        raw_topics = [raw_topics]
+    topics = list(dict.fromkeys(str(topic).strip() for topic in raw_topics
+                                if str(topic).strip() in TOPICS))[:3]
+    if not topics:
+        is_example = page.get("section") == "examples" or page.get("slug", "").startswith("examples-")
+        topics = ["examples"] if is_example else ["getting-started"]
+    facts = raw.get("facts") or []
+    if not isinstance(facts, list):
+        facts = [facts]
+    facts = [str(fact).strip() for fact in facts if str(fact).strip()][:NOTES_MAX_FACTS]
+    summary = str(raw.get("summary") or page["title"]).strip()
+    return {"summary": summary, "topics": topics, "facts": facts}
+
+
+def _note_page(page: dict) -> tuple[dict, dict | None, str | None]:
+    try:
+        print(f"  starting notes for {page['slug']} ...", flush=True)
+        return page, page_notes(page), None
+    except Exception as exc:
+        # Validation messages below are fixed, content-free labels defined in this
+        # module. Keep them so a future retry explains *which rule* rejected a note;
+        # never persist provider exception text or the raw model response.
+        if isinstance(exc, MalformedNotesResponse):
+            return page, None, f"MalformedNotesResponse: {exc}"
+        if isinstance(exc, llm.LLMTruncatedResponse):
+            return page, None, f"LLMTruncatedResponse: {exc.finish_reason}"
+        return page, None, llm.error_label(exc)
 
 
 def enrich(pages: list[dict]) -> dict[str, dict]:
     cached = json.loads(NOTES_FILE.read_text()) if NOTES_FILE.exists() else {}
+    if not isinstance(cached, dict):
+        raise RuntimeError(f"{NOTES_FILE} is not a JSON object")
+    status = json.loads(NOTES_STATUS_FILE.read_text()) if NOTES_STATUS_FILE.exists() else {}
+    status = status if isinstance(status, dict) else {}
     todo = [p for p in pages if p["slug"] not in cached]
     if todo:
         print(f"  enriching {len(todo)} pages with {config.WORKERS} workers ...")
-        for page, notes in zip(todo, llm.pmap(page_notes, todo)):
+        failures = []
+        for index, (page, notes, error) in enumerate(llm.imap(_note_page, todo), start=1):
+            if error:
+                failures.append(page["slug"])
+                status[page["slug"]] = {"status": "failed", "error": error}
+                _write_json_atomic(NOTES_STATUS_FILE, status)
+                print(f"  [{index}/{len(todo)}] {page['slug']}: FAILED ({error}); will retry on the next run")
+                continue
             cached[page["slug"]] = notes
-        NOTES_FILE.write_text(json.dumps(cached, indent=1, ensure_ascii=False))
+            status[page["slug"]] = {"status": "success", "topics": notes["topics"],
+                                     "facts": len(notes["facts"])}
+            _write_json_atomic(NOTES_FILE, cached)
+            _write_json_atomic(NOTES_STATUS_FILE, status)
+            print(f"  [{index}/{len(todo)}] {page['slug']}: {len(notes['facts'])} facts")
+        if failures:
+            raise RuntimeError(f"Wiki enrichment failed for {len(failures)} page(s); rerun to resume")
     return {p["slug"]: cached[p["slug"]] for p in pages}
 
 
@@ -115,24 +193,74 @@ def find_near_duplicates(pages: list[dict], threshold: float = 0.5) -> dict[str,
     (so timeline-js-* wins over timeline-react-*). Compare only pages from different sections
     to keep it fast. Never map a canonical page to something else.
     """
-    # Part 4 — TODO: pairwise Jaccard on shingles across sections
-    raise NotImplementedError("TODO(Part 4): pairwise Jaccard on shingles across sections")
+    shingles_by_slug = {page["slug"]: shingles(page["markdown"]) for page in pages}
+    by_slug = {page["slug"]: page for page in pages}
+    duplicates: dict[str, str] = {}
+    slugs = sorted(by_slug)
+    for i, left_slug in enumerate(slugs):
+        left = by_slug[left_slug]
+        left_shingles = shingles_by_slug[left_slug]
+        if not left_shingles:
+            continue
+        for right_slug in slugs[i + 1:]:
+            right = by_slug[right_slug]
+            if left.get("section") == right.get("section"):
+                continue
+            right_shingles = shingles_by_slug[right_slug]
+            union = left_shingles | right_shingles
+            if union and len(left_shingles & right_shingles) / len(union) >= threshold:
+                # Iteration is sorted, so the first slug remains canonical and is
+                # never remapped by a later comparison. A later duplicate pair
+                # must not replace the lexicographically first canonical slug.
+                duplicates.setdefault(right_slug, left_slug)
+    return duplicates
 
 
 # ------------------------------------------------------------------ 3. compile
 def compile_topic(topic: str, member_facts: list[tuple[str, str]], related_facts: list[tuple[str, str]],
-                  duplicates: list[tuple[str, str]]) -> str:
+                  duplicates: list[tuple[str, str]], refresh: bool = False,
+                  max_tokens: int = 1600, require_complete: bool = False) -> str:
     """Return the markdown article for one topic (strong tier, COMPILE_SYSTEM).
 
     member_facts / related_facts: [(slug, fact)]. Related facts come from pages NOT tagged with this
     topic; they are what lets the compiler notice cross-page conflicts. duplicates: [(dup, canonical)].
     """
-    # Part 4 — TODO: format the facts by source, call the strong model
-    raise NotImplementedError("TODO(Part 4): format the facts by source, call the strong model")
+    member_lines = "\n".join(f"- [{slug}] {fact}" for slug, fact in member_facts) or "(none)"
+    related_lines = "\n".join(f"- [{slug}] {fact}" for slug, fact in related_facts) or "(none)"
+    dup_lines = "\n".join(f"- {duplicate} (near-duplicate of {canonical})"
+                          for duplicate, canonical in duplicates) or "(none)"
+    prompt = (
+        f"Topic: {topic} ({TOPICS.get(topic, topic)})\n\n"
+        f"Facts from pages assigned to this topic:\n{member_lines}\n\n"
+        f"Related facts from other pages (check carefully for contradictions/conflicts or shared constraints):\n"
+        f"{related_lines}\n\n"
+        f"Near-duplicate pages omitted (mention if relevant):\n{dup_lines}\n\n"
+        f"Available topic ids for 'Related topics': {', '.join(TOPICS)}"
+    )
+    # gpt-5 models may otherwise spend the whole 1,600-token article budget on
+    # hidden reasoning and return no message content.  This is a provider-call
+    # setting only: the reference prompt, facts, pmap workflow, and fixed budget
+    # remain unchanged.
+    article = llm.chat(prompt, system=COMPILE_SYSTEM, tier="strong", max_tokens=max_tokens,
+                       use_cache=not refresh, require_complete=require_complete,
+                       reasoning_effort="minimal", verbosity="low").strip()
+    if not article:
+        raise RuntimeError(f"empty article response for topic {topic}")
+    return article
 
 
-def build(limit: int | None = None) -> dict:
-    pages = load_pages()[:limit] if limit else load_pages()
+def build(limit: int | None = None, slugs: list[str] | None = None,
+          topics: list[str] | None = None, refresh: bool = False,
+          max_tokens: int = 1600, require_complete: bool = False) -> dict:
+    all_pages = load_pages()
+    if slugs:
+        by_slug = {page["slug"]: page for page in all_pages}
+        missing = [slug for slug in slugs if slug not in by_slug]
+        if missing:
+            raise SystemExit(f"unknown page slug(s): {', '.join(missing)}")
+        pages = [by_slug[slug] for slug in slugs]
+    else:
+        pages = all_pages[:limit] if limit else all_pages
     llm.reset_usage()
     notes = enrich(pages)
     dup = find_near_duplicates(pages)
@@ -148,21 +276,29 @@ def build(limit: int | None = None) -> dict:
             by_topic[t].append(slug)
 
     jobs = []
-    for topic, slugs in sorted(by_topic.items()):
-        members = [(s, f) for s in slugs if s not in dup for f in notes[s]["facts"]]
+    for topic, topic_slugs in sorted(by_topic.items()):
+        members = [(s, f) for s in topic_slugs if s not in dup for f in notes[s]["facts"]]
         query = tokenize(TOPICS[topic] + " " + " ".join(f for _, f in members)[:1500])
-        related = [all_facts[i] for i, _ in fact_index.top(query, 40) if all_facts[i][0] not in slugs][:15]
-        dups = [(d, c) for d, c in dup.items() if d in slugs or c in slugs]
+        related = [all_facts[i] for i, _ in fact_index.top(query, 40) if all_facts[i][0] not in topic_slugs][:15]
+        dups = [(d, c) for d, c in dup.items() if d in topic_slugs or c in topic_slugs]
         jobs.append((topic, members, related, dups))
+    if topics:
+        unknown_topics = sorted(set(topics) - TOPICS.keys())
+        if unknown_topics:
+            raise SystemExit(f"unknown topic(s): {', '.join(unknown_topics)}")
+        wanted = set(topics)
+        jobs = [job for job in jobs if job[0] in wanted]
     print(f"  compiling {len(jobs)} topic articles ...")
-    articles = llm.pmap(lambda job: compile_topic(*job), jobs)
-
-    for old in config.WIKI_DIR.glob("*.md"):
-        old.unlink()
+    articles = llm.pmap(lambda job: compile_topic(*job, refresh=refresh,
+                                                   max_tokens=max_tokens,
+                                                   require_complete=require_complete), jobs)
     lint = []
     for (topic, *_), text in zip(jobs, articles):
-        (config.WIKI_DIR / f"{topic}.md").write_text(text + "\n", encoding="utf-8")
-        lint += [f"- **{topic}**: {line.lstrip('- ').strip()}" for line in text.splitlines()
+        _write_text_atomic(config.WIKI_DIR / f"{topic}.md", text + "\n")
+    for path in sorted(config.WIKI_DIR.glob("*.md")):
+        if path.name in {"index.md", "_lint.md"}:
+            continue
+        lint += [f"- **{path.stem}**: {line.lstrip('- ').strip()}" for line in path.read_text(encoding="utf-8").splitlines()
                  if "CONFLICT" in line.upper() and line.lstrip().startswith("-")]
     index = ["# Graph Nexus wiki — index", "", "## Topics", ""]
     index += [f"- [{t}]({t}.md) — {TOPICS[t]} ({len(by_topic[t])} pages)" for t in sorted(by_topic)]
@@ -171,15 +307,19 @@ def build(limit: int | None = None) -> dict:
               + (f" — duplicate of {dup[s]}" if s in dup else "") for s, n in sorted(notes.items())]
     (config.WIKI_DIR / "index.md").write_text("\n".join(index) + "\n", encoding="utf-8")
     (config.WIKI_DIR / "_lint.md").write_text("# Lint: conflicts found while compiling\n\n"
-                                              + ("\n".join(lint) or "None found.") + "\n", encoding="utf-8")
+                                               + ("\n".join(lint) or "None found.") + "\n", encoding="utf-8")
     u = llm.reset_usage()
     stats = {"pages": len(pages), "topics": len(jobs), "duplicates": len(dup), "conflict_lines": len(lint),
              "calls": u.calls, "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
              "llm_seconds": round(u.seconds, 1), "cost_usd": round(u.cost_usd(), 4)}
-    if limit:
+    if limit or slugs:
         print(f"  WARNING: data/wiki now covers only {len(pages)} pages (smoke test, cost not recorded). "
               "Run `python -m kb.compile_wiki` without --limit before the benchmark.")
     else:
+        previous = _load_index_costs().get("wiki", {})
+        if previous:
+            for key in ("calls", "input_tokens", "output_tokens", "llm_seconds", "cost_usd"):
+                stats[key] = round(previous.get(key, 0) + stats[key], 4 if key == "cost_usd" else 1)
         _save_index_cost("wiki", stats)
     return stats
 
@@ -188,7 +328,16 @@ def _save_index_cost(name: str, stats: dict) -> None:
     path = config.OUT / "index_costs.json"
     data = json.loads(path.read_text()) if path.exists() else {}
     data[name] = stats
-    path.write_text(json.dumps(data, indent=2))
+    _write_json_atomic(path, data)
+
+
+def _load_index_costs() -> dict:
+    path = config.OUT / "index_costs.json"
+    try:
+        data = json.loads(path.read_text()) if path.exists() else {}
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
 
 
 # --------------------------------------------------------------------- 4. ask
@@ -218,11 +367,19 @@ def answer(question: str, k: int = 6) -> dict:
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, help="only the first N pages (smoke test)")
+    ap.add_argument("--slug", action="append", help="one exact page slug; repeat for a bounded smoke set")
+    ap.add_argument("--topic", action="append", help="compile only one existing topic article; repeat as needed")
+    ap.add_argument("--refresh", action="store_true", help="bypass LLM cache for selected topic articles")
+    ap.add_argument("--max-tokens", type=int, default=1600,
+                    help="completion budget for selected topic compilation (default: 1600)")
+    ap.add_argument("--require-complete", action="store_true",
+                    help="reject a selected topic response whose finish_reason is length")
     ap.add_argument("--ask", help="answer a question from the compiled wiki")
     args = ap.parse_args()
     if args.ask:
         out = answer(args.ask)
         print(out["answer"], "\n\nwiki:", ", ".join(out["wiki_pages"]))
         sys.exit()
-    print(json.dumps(build(args.limit), indent=2))
+    print(json.dumps(build(args.limit, args.slug, args.topic, args.refresh,
+                           args.max_tokens, args.require_complete), indent=2))
     print(f"Wrote {config.WIKI_DIR}/index.md, _lint.md and topic articles")

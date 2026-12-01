@@ -45,8 +45,76 @@ def heading_chunks(page: dict, max_chars: int = 2000) -> list[dict]:
         most ~max_chars, each piece keeping the same breadcrumb.
       * Chunk text = breadcrumb + "\\n\\n" + body. Use _chunk() to build the dict.
     """
-    # Part 2 — TODO: walk the lines, track the heading path, flush a chunk per section
-    raise NotImplementedError("TODO(Part 2): walk the lines, track the heading path, flush a chunk per section")
+    chunks: list[dict] = []
+    path: list[tuple[int, str]] = []
+    body: list[str] = []
+    in_code = False
+
+    def emit(breadcrumb: str, lines: list[str]) -> None:
+        """Add non-empty body text, splitting oversized sections at blank lines."""
+        text = "\n".join(lines).strip()
+        if not text:
+            return
+        body_limit = max(1, max_chars - len(breadcrumb) - 2)
+
+        def split_oversized(part: str) -> list[str]:
+            """Prefer paragraph boundaries, but still bound a very long paragraph."""
+            if len(part) <= body_limit:
+                return [part]
+            pieces = []
+            remainder = part
+            while len(remainder) > body_limit:
+                cut = remainder.rfind(" ", 0, body_limit + 1)
+                if cut <= 0:
+                    cut = body_limit
+                pieces.append(remainder[:cut].rstrip())
+                remainder = remainder[cut:].lstrip()
+            if remainder:
+                pieces.append(remainder)
+            return pieces
+
+        parts = [piece for paragraph in re.split(r"\n\s*\n", text)
+                 for piece in split_oversized(paragraph)]
+        current: list[str] = []
+        current_len = 0
+        for part in parts:
+            addition = len(part) + (2 if current else 0)
+            if current and current_len + addition > body_limit:
+                chunks.append(_chunk(page, len(chunks), breadcrumb,
+                                     f"{breadcrumb}\n\n" + "\n\n".join(current)))
+                current, current_len = [], 0
+            current.append(part)
+            current_len += len(part) + (2 if len(current) > 1 else 0)
+        if current:
+            chunks.append(_chunk(page, len(chunks), breadcrumb,
+                                 f"{breadcrumb}\n\n" + "\n\n".join(current)))
+
+    for line in page["markdown"].splitlines():
+        if _FENCE.match(line):
+            in_code = not in_code
+
+        match = None if in_code else _HEADING.match(line)
+        if not match:
+            body.append(line)
+            continue
+
+        # A heading starts the next section, so everything before it belongs to
+        # the previous breadcrumb (including document prose before the first H2).
+        breadcrumb = " > ".join([page["title"]] + [text for _, text in path])
+        emit(breadcrumb, body)
+        body = []
+
+        level, text = len(match.group(1)), match.group(2).strip()
+        if level == 1:
+            # The page title is supplied separately; do not duplicate H1 in path.
+            path = []
+        else:
+            path = [(old_level, old_text) for old_level, old_text in path if old_level < level]
+            path.append((level, text))
+
+    breadcrumb = " > ".join([page["title"]] + [text for _, text in path])
+    emit(breadcrumb, body)
+    return chunks
 
 
 def _chunk(page: dict, i: int, breadcrumb: str, text: str) -> dict:

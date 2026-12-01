@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from collections import Counter, defaultdict
 
@@ -38,17 +39,19 @@ RELATIONS = {
     "PART_OF": "X is a sub-feature or component of Y",
 }
 TRIPLE_FILE = config.OUT / "triples.jsonl"
+DONE_FILE = config.OUT / "triples_done.json"
+STATUS_FILE = config.OUT / "triple_status.json"
+EXTRACT_MAX_TOKENS = config.GRAPH_EXTRACT_MAX_TOKENS
+EXTRACT_MAX_TRIPLES = config.GRAPH_EXTRACT_MAX_TRIPLES
 
-EXTRACT_SYSTEM = f"""You extract a knowledge graph from one page of the Graph Nexus JavaScript SDK docs.
-Allowed entity types: {", ".join(ENTITY_TYPES)}.
-Allowed relations (use ONLY these):
-{chr(10).join(f"- {r}: {d}" for r, d in RELATIONS.items())}
-Reply with a JSON array and nothing else. Each item:
-{{"head": "...", "head_type": "...", "relation": "...", "tail": "...", "tail_type": "...",
-  "evidence": "<verbatim quote from the page, at most 25 words>"}}
-Rules: at most 12 triples, most important first. Use canonical names: API calls as written in the
-docs without parentheses (chart.layout, GraphNexus.mode), options by name (selfLinks), features by
-their page name (map mode, 3D view, PDF export). Skip anything not stated on the page."""
+EXTRACT_SYSTEM = f"""Extract only high-value, explicitly stated relations from one Graph Nexus SDK page.
+Return exactly one compact JSON array; no Markdown, prose, explanation, or reasoning.
+Each item is {{"head":"...","head_type":"...","relation":"...","tail":"...","tail_type":"...","evidence":"..."}}.
+Allowed types: {", ".join(ENTITY_TYPES)}.
+Allowed relations: {", ".join(RELATIONS)}.
+Rules: return at most {EXTRACT_MAX_TRIPLES} triples, most important first. Evidence is an exact quote of at most
+12 words from the supplied page. Use only facts directly stated in that page. Use API names as written
+without parentheses. If no allowed relation is stated, return []."""
 
 
 # -------------------------------------------------------------------- helpers
@@ -82,39 +85,196 @@ def deterministic_layer(g: nx.MultiDiGraph, pages: list[dict]) -> None:
     Edge attributes: relation, layer="deterministic", source=<page slug or "api">.
     Only add NEXT / LINKS_TO edges to pages that exist in `pages`.
     """
-    # Part 5 — TODO: nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF
-    raise NotImplementedError("TODO(Part 5): nodes + IN_SECTION, NEXT, LINKS_TO, MENTIONS, MEMBER_OF")
+    known_slugs = {page["slug"] for page in pages}
+    for page in pages:
+        page_id = f"page:{page['slug']}"
+        section_id = f"section:{page.get('section', '')}"
+        g.add_node(page_id, type="Page", label=page["title"], title=page["title"],
+                   section=page.get("section", ""))
+        g.add_node(section_id, type="Section", label=page.get("section", ""))
+        g.add_edge(page_id, section_id, relation="IN_SECTION", layer="deterministic", source=page["slug"])
+
+    for page in pages:
+        page_id = f"page:{page['slug']}"
+        next_slug = page.get("next")
+        if next_slug in known_slugs:
+            g.add_edge(page_id, f"page:{next_slug}", relation="NEXT", layer="deterministic", source=page["slug"])
+        for linked_slug in page.get("links", []):
+            if linked_slug in known_slugs:
+                g.add_edge(page_id, f"page:{linked_slug}", relation="LINKS_TO", layer="deterministic", source=page["slug"])
+        for symbol in page.get("symbols", []):
+            symbol = str(symbol).strip()
+            if not symbol:
+                continue
+            symbol_id = f"sym:{symbol}"
+            g.add_node(symbol_id, type="Symbol", label=symbol)
+            g.add_edge(page_id, symbol_id, relation="MENTIONS", layer="deterministic", source=page["slug"])
+            if "." in symbol:
+                object_name = symbol.split(".", 1)[0]
+                object_id = f"obj:{object_name}"
+                g.add_node(object_id, type="Object", label=object_name)
+                g.add_edge(symbol_id, object_id, relation="MEMBER_OF", layer="deterministic", source="api")
 
 
 # ------------------------------------------------------------------ (b) layer
+class MalformedTripleResponse(RuntimeError):
+    """The model did not return the required JSON array."""
+
+
+class TripleValidationFailure(RuntimeError):
+    """The model returned triples, but none passed ontology/evidence validation."""
+
+
 def extract_triples(page: dict) -> list[dict]:
     """Call the strong model with EXTRACT_SYSTEM on one page and return only VALID triples:
-    relation in RELATIONS, non-empty head/tail, evidence_ok(...) True. Unknown types become
-    "Feature". Add "source": page slug to every triple."""
-    # Part 5 — TODO: prompt, parse a JSON array, validate against the ontology + evidence
-    raise NotImplementedError("TODO(Part 5): prompt, parse a JSON array, validate against the ontology + evidence")
+    relation/types in the closed ontology, non-empty head/tail, evidence_ok(...) True.
+    Add "source": page slug to every triple."""
+    prompt = (f"Title: {page['title']}\nSlug: {page['slug']}\nSection: {page.get('section', '')}\n\n"
+              f"Page text:\n{page['markdown'][:12000]}")
+    # gpt-5-family reasoning tokens count against max_completion_tokens. This compact
+    # task has six short triples at most and opts into minimal reasoning / low verbosity
+    # instead of masking truncation with an unbounded completion allowance.
+    response = llm.chat(prompt, system=EXTRACT_SYSTEM, tier="strong", max_tokens=EXTRACT_MAX_TOKENS,
+                        use_cache=False, require_complete=True, reasoning_effort="minimal", verbosity="low")
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", response.strip(), flags=re.I)
+    try:
+        raw = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        raise MalformedTripleResponse("expected exactly one JSON array") from exc
+    if not isinstance(raw, list):
+        raise MalformedTripleResponse("expected a JSON array")
+    if not raw:
+        return []                         # Explicit [] is a legitimate zero-triple page.
+    triples = []
+    for item in raw[:EXTRACT_MAX_TRIPLES]:
+        if not isinstance(item, dict):
+            continue
+        raw_head, raw_tail = item.get("head"), item.get("tail")
+        if not isinstance(raw_head, str) or not isinstance(raw_tail, str):
+            continue
+        head, tail = raw_head.strip(), raw_tail.strip()
+        relation = str(item.get("relation", "")).strip()
+        evidence = str(item.get("evidence", "")).strip()
+        head_type = str(item.get("head_type", "")).strip()
+        tail_type = str(item.get("tail_type", "")).strip()
+        if (not head or not tail or relation not in RELATIONS or head_type not in ENTITY_TYPES
+                or tail_type not in ENTITY_TYPES or not evidence_ok(evidence, page["markdown"])):
+            continue
+        triples.append({"head": head, "head_type": head_type,
+                        "relation": relation, "tail": tail,
+                        "tail_type": tail_type,
+                        "evidence": evidence, "source": page["slug"]})
+    if not triples:
+        raise TripleValidationFailure("no returned triple passed ontology/evidence validation")
+    return triples
 
 
-def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
+def _save_done(done: set[str]) -> None:
+    """Atomically checkpoint successful pages, including pages with zero valid triples."""
+    tmp = DONE_FILE.with_suffix(DONE_FILE.suffix + ".tmp")
+    tmp.write_text(json.dumps(sorted(done)))
+    os.replace(tmp, DONE_FILE)
+
+
+def _load_status() -> dict[str, dict]:
+    if not STATUS_FILE.exists():
+        return {}
+    try:
+        raw = json.loads(STATUS_FILE.read_text())
+        return raw if isinstance(raw, dict) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def _save_status(status: dict[str, dict]) -> None:
+    """Atomically persist content-free extraction diagnostics by page."""
+    tmp = STATUS_FILE.with_suffix(STATUS_FILE.suffix + ".tmp")
+    tmp.write_text(json.dumps(status, indent=1, sort_keys=True))
+    os.replace(tmp, STATUS_FILE)
+
+
+def _load_cached_triples() -> tuple[dict[str, list], set[str]]:
+    """Load an append-only cache, tolerating a torn final line after an interruption."""
     cached: dict[str, list] = {}
     if TRIPLE_FILE.exists():
         for line in TRIPLE_FILE.read_text().splitlines():
-            row = json.loads(line)
-            cached.setdefault(row["source"], []).append(row)
-        done = set(json.loads((config.OUT / "triples_done.json").read_text())) \
-            if (config.OUT / "triples_done.json").exists() else set(cached)
+            try:
+                row = json.loads(line)
+                cached.setdefault(row["source"], []).append(row)
+            except (json.JSONDecodeError, KeyError, TypeError):
+                continue
+    if DONE_FILE.exists():
+        try:
+            done = set(json.loads(DONE_FILE.read_text()))
+        except (json.JSONDecodeError, TypeError):
+            done = set(cached)
     else:
         done = set()
+    # A process can be interrupted after fsync(triples) and before the atomic done
+    # update. Valid durable triples are sufficient to recover that completed page
+    # and avoid an unnecessary paid call on resume.
+    done.update(cached)
+    return cached, done
+
+
+def _extract_page(page: dict) -> tuple[dict, list[dict], str | None]:
+    """Turn an API failure into a per-page result so the rest of the index can continue."""
+    try:
+        print(f"  starting {page['slug']} ...", flush=True)
+        return page, extract_triples(page), None
+    except Exception as exc:
+        # Avoid logging provider messages because they can include request details.
+        return page, [], llm.error_label(exc)
+
+
+def llm_layer(g: nx.MultiDiGraph, pages: list[dict]) -> list[dict]:
+    cached, done = _load_cached_triples()
+    status = _load_status()
+    # A legacy/corrupt checkpoint must not skip a supposed successful page with
+    # neither durable triples nor an explicit legitimate-empty status.
+    inconsistent = {slug for slug in done if slug not in cached and status.get(slug, {}).get("status") != "empty"}
+    for slug in inconsistent:
+        done.remove(slug)
+        status[slug] = {"status": "failed", "error": "checkpoint_inconsistent"}
+    if inconsistent:
+        _save_done(done)
+        _save_status(status)
+    # Recover rows that were flushed before an interruption but whose status/done
+    # write did not finish. This preserves exactly-once extraction on resume.
+    recovered = {slug for slug in done if slug in cached and status.get(slug, {}).get("status") != "success"}
+    for slug in recovered:
+        status[slug] = {"status": "success", "triples": len(cached[slug]), "recovered": True}
+    if recovered:
+        _save_done(done)
+        _save_status(status)
     todo = [p for p in pages if p["slug"] not in done]
     if todo:
-        print(f"  extracting triples from {len(todo)} pages with {config.WORKERS} workers ...")
+        print(f"  extracting triples from {len(todo)} pages with {config.WORKERS} workers "
+              f"(connect/read/write/pool {config.LLM_CONNECT_TIMEOUT_SECONDS:g}/"
+              f"{config.LLM_READ_TIMEOUT_SECONDS:g}/{config.LLM_WRITE_TIMEOUT_SECONDS:g}/"
+              f"{config.LLM_POOL_TIMEOUT_SECONDS:g}s, retries {config.LLM_RETRIES}) ...")
+        failures = []
         with TRIPLE_FILE.open("a") as f:
-            for page, triples in zip(todo, llm.imap(extract_triples, todo)):
+            for index, (page, triples, error) in enumerate(llm.imap(_extract_page, todo), start=1):
+                if error:
+                    failures.append(page["slug"])
+                    status[page["slug"]] = {"status": "failed", "error": error}
+                    _save_status(status)
+                    print(f"  [{index}/{len(todo)}] {page['slug']}: FAILED ({error}); will retry on the next run")
+                    continue
                 cached[page["slug"]] = triples
-                done.add(page["slug"])
                 for t in triples:
                     f.write(json.dumps(t, ensure_ascii=False) + "\n")
-        (config.OUT / "triples_done.json").write_text(json.dumps(sorted(done)))
+                f.flush()
+                os.fsync(f.fileno())
+                done.add(page["slug"])
+                _save_done(done)
+                outcome = "empty" if not triples else "success"
+                status[page["slug"]] = {"status": outcome, "triples": len(triples)}
+                _save_status(status)
+                print(f"  [{index}/{len(todo)}] {page['slug']}: {len(triples)} valid triples ({outcome})")
+        if failures:
+            print(f"  {len(failures)} page(s) failed and were not checkpointed: {', '.join(failures)}")
     symbols = {canon(d["label"]): n for n, d in g.nodes(data=True) if d.get("type") == "Symbol"}
     triples = [t for p in pages for t in cached.get(p["slug"], [])]
     for t in triples:
@@ -138,8 +298,32 @@ def derived_layer(g: nx.MultiDiGraph, min_shared: int = 2) -> None:
         neighbours; attribute weight = number shared.
     Use layer="derived".
     """
-    # Part 5 — TODO: MENTIONED_IN from llm edges, RELATED from shared neighbours
-    raise NotImplementedError("TODO(Part 5): MENTIONED_IN from llm edges, RELATED from shared neighbours")
+    mentioned_in: set[tuple[str, str]] = set()
+    for u, v, data in list(g.edges(data=True)):
+        if data.get("layer") != "llm":
+            continue
+        page_id = f"page:{data.get('source', '')}"
+        if page_id not in g:
+            continue
+        for entity in (u, v):
+            pair = (entity, page_id)
+            if pair not in mentioned_in:
+                g.add_edge(entity, page_id, relation="MENTIONED_IN", layer="derived", source=data["source"])
+                mentioned_in.add(pair)
+
+    concepts: dict[str, set[str]] = {node: set() for node, data in g.nodes(data=True) if data.get("type") == "Page"}
+    for page_id in concepts:
+        concepts[page_id].update(v for _, v, data in g.out_edges(page_id, data=True)
+                                 if data.get("relation") == "MENTIONS")
+        concepts[page_id].update(u for u, _, data in g.in_edges(page_id, data=True)
+                                 if data.get("relation") == "MENTIONED_IN")
+    pages = sorted(concepts)
+    for i, left in enumerate(pages):
+        for right in pages[i + 1:]:
+            weight = len(concepts[left] & concepts[right])
+            if weight >= min_shared:
+                for source, target in ((left, right), (right, left)):
+                    g.add_edge(source, target, relation="RELATED", layer="derived", weight=weight, source="derived")
 
 
 # --------------------------------------------------------- stretch: similar layer
@@ -153,14 +337,46 @@ def similar_layer(g: nx.MultiDiGraph, min_jaccard: float = 0.5, min_pages: int =
     Returns the number of similar pairs (each pair adds two edges).
     Only runs with `python -m kb.graph_build --similar`, so the default graph stays unchanged.
     """
-    # Part 5 — TODO: (stretch) Jaccard of the page sets of same-type concepts
-    raise NotImplementedError("TODO(Part 5): (stretch) Jaccard of the page sets of same-type concepts")
+    pages_by_node: dict[str, set[str]] = defaultdict(set)
+    for page_id, node, data in g.edges(data=True):
+        if data.get("relation") == "MENTIONS" and g.nodes[page_id].get("type") == "Page":
+            pages_by_node[node].add(page_id)
+    for node, page_id, data in g.edges(data=True):
+        if data.get("relation") == "MENTIONED_IN" and g.nodes[page_id].get("type") == "Page":
+            pages_by_node[node].add(page_id)
+
+    by_type: dict[str, list[str]] = defaultdict(list)
+    for node, page_set in pages_by_node.items():
+        if len(page_set) >= min_pages:
+            by_type[g.nodes[node].get("type", "")].append(node)
+    pairs = 0
+    for nodes in by_type.values():
+        for i, left in enumerate(sorted(nodes)):
+            for right in sorted(nodes)[i + 1:]:
+                union = pages_by_node[left] | pages_by_node[right]
+                score = len(pages_by_node[left] & pages_by_node[right]) / len(union)
+                if score >= min_jaccard:
+                    for source, target in ((left, right), (right, left)):
+                        g.add_edge(source, target, relation="SIMILAR_TO", layer="similar",
+                                   weight=round(score, 2), source="similar")
+                    pairs += 1
+    return pairs
 
 
 # ------------------------------------------------------------------- build
 def build(use_llm: bool = True, limit: int | None = None,
           similar: bool = False) -> tuple[nx.MultiDiGraph, dict]:
     pages = load_pages()[:limit] if limit else load_pages()
+    # Keep the one-off indexing cost cumulative when a full build resumes after
+    # one or more failed pages.  ``llm_layer`` only charges the pages it still
+    # needs, so replacing the saved cost with this run's Usage would erase the
+    # cost of the already-completed checkpoint.
+    done_before: set[str] = set()
+    if use_llm and not limit and DONE_FILE.exists():
+        try:
+            done_before = set(json.loads(DONE_FILE.read_text()))
+        except (OSError, json.JSONDecodeError, TypeError):
+            pass
     g = nx.MultiDiGraph()
     llm.reset_usage()
     deterministic_layer(g, pages)
@@ -178,10 +394,12 @@ def build(use_llm: bool = True, limit: int | None = None,
              "llm_seconds": round(u.seconds, 1), "cost_usd": round(u.cost_usd(), 4)}
     if use_llm and not limit:
         from .compile_wiki import _save_index_cost
-        if not u.calls:                     # every triple came from out/triples.jsonl: keep the cost that
-            prev = _load_index_costs().get("graph", {})          # was paid when they were extracted
-            stats.update({k: prev[k] for k in ("calls", "input_tokens", "output_tokens", "llm_seconds", "cost_usd")
-                          if k in prev})
+        prev = _load_index_costs().get("graph", {})
+        if done_before and prev:
+            # A checkpoint was present before this run, so its recorded index
+            # work belongs to the same full build.  Add only the new Usage.
+            for key in ("calls", "input_tokens", "output_tokens", "llm_seconds", "cost_usd"):
+                stats[key] = round(prev.get(key, 0) + stats[key], 4 if key == "cost_usd" else 1)
         _save_index_cost("graph", stats)
     if limit:
         print(f"  WARNING: out/graph.json now holds only {len(pages)} pages (smoke test, cost not recorded). "
@@ -201,13 +419,19 @@ _ENDPOINTS = {"source": "from", "target": "to"}
 
 def save(g: nx.MultiDiGraph) -> None:
     data = nx.node_link_data(g, edges="edges", **_ENDPOINTS)
-    (config.OUT / "graph.json").write_text(json.dumps(data, ensure_ascii=False))
+    json_path = config.OUT / "graph.json"
+    json_tmp = json_path.with_suffix(".json.tmp")
+    json_tmp.write_text(json.dumps(data, ensure_ascii=False))
+    os.replace(json_tmp, json_path)
     flat = nx.MultiDiGraph()
     for n, d in g.nodes(data=True):
         flat.add_node(n, **{k: str(v) for k, v in d.items()})
     for u, v, d in g.edges(data=True):
         flat.add_edge(u, v, **{k: str(v_) for k, v_ in d.items()})
-    nx.write_graphml(flat, config.OUT / "graph.graphml")
+    graphml_path = config.OUT / "graph.graphml"
+    graphml_tmp = graphml_path.with_suffix(".graphml.tmp")
+    nx.write_graphml(flat, graphml_tmp)
+    os.replace(graphml_tmp, graphml_path)
 
 
 def load() -> nx.MultiDiGraph:
